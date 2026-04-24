@@ -79,6 +79,282 @@ except Exception as e:  # pragma: no cover – surfaced via /health
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Derived / soft-event detector
+# =============================================================================
+# The VLM raw output carries a lot of valuable, per-frame signals in the
+# `squads`, `views`, and `metrics` sections that the original validator
+# discards for segmentation purposes (they are treated as static snapshots).
+#
+# This layer inspects those sections, detects meaningful *transitions* across
+# consecutive snapshots, and promotes them into synthetic events with
+# `synthetic: true` so downstream segmentation can cut additional slots.
+#
+# Supported transitions (all priority 3 or 4 — below kill/knock so they never
+# steal climax slots):
+#   - low_hp_alert    : a squad member becomes is_low_hp=True (or their
+#                       hp_bucket drops into a lower tier)
+#   - firing_started  : action transitions to "firing"
+#   - sprint_started  : action transitions to "sprinting"
+#   - pov_locked      : views flip from observer_mode=true to pov_confirmed=true
+#   - phase_change    : metrics.phase value changes
+#
+# Safety:
+#   1. Each synthetic event is flagged `synthetic: true, source_section: ...`
+#      for traceability.
+#   2. We register the new types into the validator's _EVENT_PRIORITY_MAP so
+#      the existing _l1_clean_events priority lookup finds them (it would
+#      otherwise overwrite with _DEFAULT_PRIORITY=4 for firing_started, etc.).
+#   3. De-duped inline by (type, actor) — re-triggering only when the
+#      underlying signal genuinely changes state.
+#   4. Controlled by request field `enable_derived_events` (default true).
+# =============================================================================
+
+_DERIVED_EVENT_PRIORITIES = {
+    "low_hp_alert":     3,   # tension beat, but lower than knock/kill
+    "firing_started":   3,   # combat trigger
+    "sprint_started":   4,   # movement beat
+    "pov_locked":       4,   # director cue
+    "phase_change":     4,   # zone / macro beat
+}
+
+# HP bucket ordering (higher index = healthier). Used to detect "getting
+# hurt" transitions (healthier → lower bucket) vs "healed/revived".
+_HP_BUCKET_ORDER = {
+    "0":       0,
+    "1_25":    1,
+    "26_50":   2,
+    "51_75":   3,
+    "76_100":  4,
+}
+
+
+def _register_derived_priorities():
+    """Patch the validator's priority map so synthetic events are recognised
+    (idempotent — safe to call multiple times)."""
+    if not _FULL_AVAILABLE or _vv is None:
+        return
+    prio_map = getattr(_vv, "_EVENT_PRIORITY_MAP", None)
+    if not isinstance(prio_map, dict):
+        return
+    for ev_type, prio in _DERIVED_EVENT_PRIORITIES.items():
+        prio_map.setdefault(ev_type, prio)
+
+
+_register_derived_priorities()
+
+
+def _derive_soft_events(vlm_output):
+    """Return a list of synthetic events derived from squads/views/metrics
+    transitions. Each event follows the standard VLM event schema so the
+    existing validator pipeline (L1/L1B/L2/SV/L3) can consume it verbatim.
+    """
+    squads  = vlm_output.get("squads")  or []
+    views   = vlm_output.get("views")   or []
+    metrics = vlm_output.get("metrics") or []
+
+    soft = []
+
+    # ── squads transitions (firing / sprint / low-hp) ───────────────────
+    # Group snapshots per (player, team) and walk them in time order.
+    if isinstance(squads, list):
+        per_player = {}
+        for s in squads:
+            if not isinstance(s, dict):
+                continue
+            player = s.get("player") or s.get("actor")
+            team   = s.get("team")
+            if not player:
+                continue
+            per_player.setdefault((player, team), []).append(s)
+
+        for (player, team), snaps in per_player.items():
+            try:
+                snaps_sorted = sorted(
+                    snaps,
+                    key=lambda x: float(x.get("video_time") or 0)
+                )
+            except Exception:
+                snaps_sorted = snaps
+
+            prev_action   = None
+            prev_is_low   = False
+            prev_bucket   = None
+            for s in snaps_sorted:
+                vt      = s.get("video_time")
+                k       = s.get("k")
+                conf    = s.get("confidence", 0.8)
+                action  = s.get("action")
+                is_low  = bool(s.get("is_low_hp", False))
+                bucket  = s.get("hp_bucket")
+                loc     = s.get("location_tag")
+
+                # --- firing_started ---------------------------------------
+                if action == "firing" and prev_action != "firing":
+                    soft.append({
+                        "k":             k,
+                        "video_time":    vt,
+                        "type":          "firing_started",
+                        "actor":         player,
+                        "team":          team,
+                        "target":        None,
+                        "target_team":   None,
+                        "weapon":        None,
+                        "damage_type":   None,
+                        "evidence_mode": "squad_snapshot",
+                        "evidence_k":    [k] if k is not None else [],
+                        "position_tag":  loc,
+                        "confidence":    conf,
+                        "synthetic":     True,
+                        "source_section": "squads",
+                    })
+
+                # --- sprint_started ---------------------------------------
+                if action == "sprinting" and prev_action != "sprinting":
+                    soft.append({
+                        "k":             k,
+                        "video_time":    vt,
+                        "type":          "sprint_started",
+                        "actor":         player,
+                        "team":          team,
+                        "target":        None,
+                        "target_team":   None,
+                        "evidence_mode": "squad_snapshot",
+                        "evidence_k":    [k] if k is not None else [],
+                        "position_tag":  loc,
+                        "confidence":    conf,
+                        "synthetic":     True,
+                        "source_section": "squads",
+                    })
+
+                # --- low_hp_alert ----------------------------------------
+                # Fire on transition into low-hp, OR on a hp_bucket drop
+                # (healthier → lower). Don't fire every frame while stuck
+                # in the same low bucket.
+                bucket_dropped = (
+                    prev_bucket is not None and bucket is not None and
+                    _HP_BUCKET_ORDER.get(bucket, 99)
+                        < _HP_BUCKET_ORDER.get(prev_bucket, -1)
+                )
+                if (is_low and not prev_is_low) or bucket_dropped:
+                    soft.append({
+                        "k":             k,
+                        "video_time":    vt,
+                        "type":          "low_hp_alert",
+                        "actor":         player,
+                        "team":          team,
+                        "target":        None,
+                        "target_team":   None,
+                        "evidence_mode": "squad_snapshot",
+                        "evidence_k":    [k] if k is not None else [],
+                        "position_tag":  loc,
+                        "confidence":    conf,
+                        "hp_bucket":     bucket,
+                        "synthetic":     True,
+                        "source_section": "squads",
+                    })
+
+                prev_action  = action
+                prev_is_low  = is_low
+                prev_bucket  = bucket
+
+    # ── views transitions (pov_locked) ──────────────────────────────────
+    if isinstance(views, list):
+        try:
+            views_sorted = sorted(
+                [v for v in views if isinstance(v, dict)],
+                key=lambda x: float(x.get("video_time") or 0),
+            )
+        except Exception:
+            views_sorted = [v for v in views if isinstance(v, dict)]
+
+        prev_observer_mode = None
+        prev_pov_confirmed = None
+        for v in views_sorted:
+            vt             = v.get("video_time")
+            k              = v.get("k")
+            observer_mode  = bool(v.get("observer_mode", False))
+            pov_confirmed  = bool(v.get("pov_confirmed", False))
+            camera         = v.get("camera_mode")
+
+            locked_now = (
+                pov_confirmed and
+                prev_pov_confirmed is False and
+                # Either transitioning out of observer mode, OR confirming
+                # lock even within observer view.
+                (prev_observer_mode in (True, None) or not observer_mode)
+            )
+            if locked_now:
+                soft.append({
+                    "k":             k,
+                    "video_time":    vt,
+                    "type":          "pov_locked",
+                    "actor":         None,
+                    "team":          None,
+                    "target":        None,
+                    "target_team":   None,
+                    "evidence_mode": "view_snapshot",
+                    "evidence_k":    [k] if k is not None else [],
+                    "camera_mode":   camera,
+                    "confidence":    0.85,
+                    "synthetic":     True,
+                    "source_section": "views",
+                })
+
+            prev_observer_mode = observer_mode
+            prev_pov_confirmed = pov_confirmed
+
+    # ── metrics transitions (phase_change) ──────────────────────────────
+    if isinstance(metrics, list):
+        try:
+            metrics_sorted = sorted(
+                [m for m in metrics if isinstance(m, dict)],
+                key=lambda x: float(x.get("video_time") or 0),
+            )
+        except Exception:
+            metrics_sorted = [m for m in metrics if isinstance(m, dict)]
+
+        prev_phase = None
+        for m in metrics_sorted:
+            vt    = m.get("video_time")
+            k     = m.get("k")
+            phase = m.get("phase")
+            if phase is None:
+                continue
+            if prev_phase is not None and phase != prev_phase:
+                soft.append({
+                    "k":             k,
+                    "video_time":    vt,
+                    "type":          "phase_change",
+                    "actor":         None,
+                    "team":          None,
+                    "target":        None,
+                    "target_team":   None,
+                    "evidence_mode": "metric_snapshot",
+                    "evidence_k":    [k] if k is not None else [],
+                    "phase_from":    prev_phase,
+                    "phase_to":      phase,
+                    "confidence":    0.90,
+                    "synthetic":     True,
+                    "source_section": "metrics",
+                })
+            prev_phase = phase
+
+    return soft
+
+
+def _summarise_events_by_type(events):
+    """Return a {type: count} dict for a list of events.
+    Used by validation_log to show the derived-event breakdown."""
+    counts = {}
+    for ev in events or []:
+        t = ev.get("type") if isinstance(ev, dict) else None
+        if not t:
+            continue
+        counts[t] = counts.get(t, 0) + 1
+    return counts
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Flask app
 # ─────────────────────────────────────────────────────────────────────────────
 app = Flask(__name__)
@@ -91,8 +367,9 @@ def health_check():
     return jsonify({
         "status": "healthy" if _FULL_AVAILABLE else "degraded",
         "service": "vlm_validator",
-        "version": "2.0.0",
+        "version": "2.1.0",
         "full_pipeline": _FULL_AVAILABLE,
+        "derived_event_types": sorted(_DERIVED_EVENT_PRIORITIES.keys()),
     })
 
 
@@ -103,9 +380,13 @@ def service_info():
         "name": "VLM Validator Service",
         "description": (
             "Full L1 / L1B / L1.5 / L2 / short-video / L3 intent pipeline "
-            "wrapped as an HTTP service."
+            "wrapped as an HTTP service, with a squads/views/metrics "
+            "state-transition detector that promotes low_hp_alert, "
+            "firing_started, sprint_started, pov_locked, and phase_change "
+            "into first-class events for richer segmentation."
         ),
-        "version": "2.0.0",
+        "version": "2.1.0",
+        "derived_event_types": sorted(_DERIVED_EVENT_PRIORITIES.keys()),
         "endpoints": [
             {"path": "/health",   "method": "GET",  "description": "Health check"},
             {"path": "/info",     "method": "GET",  "description": "Service information"},
@@ -136,9 +417,15 @@ def _coerce_to_json(value, field_name):
     )
 
 
-def _run_full_pipeline(vlm, frames, game_type):
+def _run_full_pipeline(vlm, frames, game_type, enable_derived_events=True):
     """Run the complete validate_vlm pipeline. Mirrors ValidateVlmTool._invoke
-    but returns a plain dict instead of yielding ToolInvokeMessages."""
+    but returns a plain dict instead of yielding ToolInvokeMessages.
+
+    When `enable_derived_events` is true (default), we promote meaningful
+    transitions in squads/views/metrics into synthetic events (low_hp_alert,
+    firing_started, sprint_started, pov_locked, phase_change) so downstream
+    segmentation gets richer slot density.
+    """
     from datetime import datetime
 
     # Ground-truth frame map ---------------------------------------------------
@@ -153,9 +440,26 @@ def _run_full_pipeline(vlm, frames, game_type):
     raw_metrics = vlm.get("metrics", []) or []
     raw_squads  = vlm.get("squads",  []) or []
 
+    # ── Derived (synthetic) events from squads / views / metrics ───────
+    # We append them to raw_events BEFORE L1 cleaning so they go through
+    # the same gt-map resolution, confidence filter, dedup, priority
+    # assignment, simultaneous clustering, L2 causality, and short-video
+    # thinning as native VLM events. No downstream code has to special-case
+    # them — they are indistinguishable except for the `synthetic: true`
+    # trace flag.
+    derived_events = []
+    if enable_derived_events:
+        try:
+            derived_events = _derive_soft_events(vlm)
+        except Exception as derr:  # pragma: no cover – defensive
+            logger.exception(f"Soft-event derivation failed: {derr}")
+            derived_events = []
+
+    combined_raw_events = list(raw_events) + list(derived_events)
+
     # L1 ----------------------------------------------------------------------
     drift_log = []
-    l1_events  = _vv._l1_clean_events(raw_events, gt_map, drift_log)
+    l1_events  = _vv._l1_clean_events(combined_raw_events, gt_map, drift_log)
     l1_views   = _vv._l1_clean_section(raw_views,   gt_map, drift_log, "views")
     l1_metrics = _vv._l1_clean_section(raw_metrics, gt_map, drift_log, "metrics")
     l1_squads  = _vv._l1_clean_section(raw_squads,  gt_map, drift_log, "squads")
@@ -194,6 +498,7 @@ def _run_full_pipeline(vlm, frames, game_type):
         "timestamp":             datetime.now().isoformat(),
         "game_type":             game_type,
         "input_event_count":     len(raw_events),
+        "derived_event_count":   len(derived_events),
         "l1_event_count":        len(l1_events),
         "l2_event_count":        len(l2_events),
         "final_event_count":     len(final_events),
@@ -206,6 +511,8 @@ def _run_full_pipeline(vlm, frames, game_type):
             "team_fight_count":     len(intent_analysis.get("team_fight", [])),
             "team_wipe_count":      len(intent_analysis.get("team_wipe", [])),
         },
+        "derived_breakdown":     _summarise_events_by_type(derived_events),
+        "synthetic_in_final":    sum(1 for e in final_events if e.get("synthetic")),
     }
 
     return {
@@ -228,12 +535,15 @@ def _run_full_pipeline(vlm, frames, game_type):
         "sanity_checks":   sanity_checks,
         "validation_log":  validation_log,
         "stats": {
-            "input_events":      len(raw_events),
-            "l1_events":         len(l1_events),
-            "l2_events":         len(l2_events),
-            "output_events":     len(final_events),
-            "dropped_events":    len(raw_events) - len(final_events),
-            "drift_corrections": len(drift_log),
+            "input_events":       len(raw_events),
+            "derived_events":     len(derived_events),
+            "combined_raw":       len(combined_raw_events),
+            "l1_events":          len(l1_events),
+            "l2_events":          len(l2_events),
+            "output_events":      len(final_events),
+            "dropped_events":     len(combined_raw_events) - len(final_events),
+            "synthetic_in_final": sum(1 for e in final_events if e.get("synthetic")),
+            "drift_corrections":  len(drift_log),
         },
     }
 
@@ -274,6 +584,16 @@ def validate_vlm():
         )
         game_type = (data.get("game_type") or "pubg_mobile").strip().lower()
 
+        # Soft-event switch: default ON, allow disabling per-request if the
+        # caller wants strictly-literal VLM events (e.g. for debugging).
+        _enable_raw = data.get("enable_derived_events", True)
+        if isinstance(_enable_raw, str):
+            enable_derived_events = _enable_raw.strip().lower() not in (
+                "0", "false", "no", "off", ""
+            )
+        else:
+            enable_derived_events = bool(_enable_raw)
+
         if vlm_raw is None:
             return jsonify({
                 "success": False,
@@ -313,7 +633,10 @@ def validate_vlm():
             }), 503
 
         # Run the full pipeline ----------------------------------------------
-        result = _run_full_pipeline(vlm_output, frames, game_type)
+        result = _run_full_pipeline(
+            vlm_output, frames, game_type,
+            enable_derived_events=enable_derived_events,
+        )
 
         if result.get("error"):
             return jsonify({"success": False, "error": result["error"]}), 400

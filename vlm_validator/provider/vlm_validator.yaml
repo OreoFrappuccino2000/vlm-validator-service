@@ -1,0 +1,13 @@
+identity:
+  author: oliviadong
+  name: vlm_validator
+  label:
+    en_US: VLM Output Validator
+    zh_Hans: VLM 输出校验工具
+  description:
+    en_US: Validates VLM output with ground-truth correction, confidence filtering, intent recognition, and player anonymization.
+    zh_Hans: 校验 VLM 输出，包含真值校正、置信度过滤、意图识别和玩家名称模糊化。
+  icon: icon.svg
+tools:
+  - tools/validate_vlm.yaml
+credentials_for_provider:

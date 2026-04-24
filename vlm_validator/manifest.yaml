@@ -1,0 +1,29 @@
+version: 0.0.1
+type: plugin
+author: oliviadong
+name: vlm_validator
+created_at: 2025-01-01T00:00:00.000000Z
+meta:
+  version: 0.0.1
+  arch:
+    - amd64
+    - arm64
+  runner:
+    language: python
+    version: "3.12"
+    entrypoint: main.py
+label:
+  en_US: VLM Output Validator
+  zh_Hans: VLM 输出校验工具
+description:
+  en_US: Validates and cleans VLM (Vision Language Model) output for gaming video analysis. Applies ground-truth timestamp correction, confidence filtering, deduplication, intent recognition, and player name anonymization based on Skills.md rules.
+  zh_Hans: 校验和清洗 VLM（视觉语言模型）的游戏视频分析输出。应用真值时间戳校正、置信度过滤、去重、意图识别和基于 Skills.md 规则的玩家名称模糊化。
+icon: icon.svg
+resource:
+  memory: 268435456   # 256 MB
+  permission:
+    tool:
+      enabled: true
+plugins:
+  tools:
+    - tools/validate_vlm.yaml

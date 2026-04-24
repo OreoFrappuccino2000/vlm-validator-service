@@ -1,0 +1,125 @@
+identity:
+  name: validate_vlm
+  author: oliviadong
+  label:
+    en_US: Validate VLM Output
+    zh_Hans: 校验 VLM 输出
+description:
+  human:
+    en_US: >
+      Validate and clean VLM (Vision Language Model) output for PUBG Mobile
+      e-sports commentary, optimized for short-video delivery.
+      - L1 Schema cleaning: ground-truth k→video_time mapping, confidence
+        filtering, smart deduplication by (type, actor, target), priority assignment
+      - L2 E-sports validation: timestamp monotonicity, kill-chain causality,
+        player state machine (alive → knocked → eliminated), short-video rhythm
+        optimization (density thinning, climax detection)
+      - L3 Semantic enrichment: intent recognition (multi_kill, rescue_attempt,
+        team_fight, team_wipe) and 老白-style player name anonymization
+      - Returns cleaned four-dimensional output plus intent_analysis,
+        short_video_optimization, sanity_checks, and validation_log
+    zh_Hans: >
+      校验和清洗 VLM（视觉语言模型）在 PUBG Mobile 电竞解说场景的输出，面向短视频交付优化。
+      - L1 Schema 清洗：k→video_time 真值映射、置信度过滤、按 (type, actor, target)
+        智能去重、事件优先级赋值
+      - L2 电竞逻辑校验：时间戳单调性、击杀链因果、玩家状态机（alive→knocked→eliminated）、
+        短视频节奏优化（密度稀释、高潮点识别）
+      - L3 语义增强：意图识别（连杀/救援/团战/团灭）+ 老白风格玩家名模糊化
+      - 返回清洗后的四维输出 + intent_analysis + short_video_optimization
+        + sanity_checks + validation_log
+  llm: >
+    Validate and enrich VLM output for PUBG Mobile short-video commentary.
+    Takes raw VLM JSON (events/views/metrics/squads) and the frames list from
+    the extract-frames step. Applies three validation layers: schema cleaning,
+    e-sports logic (kill-chain / state machine / short-video rhythm), and
+    semantic enrichment (intents + anonymization). Optional game_type parameter
+    reserved for multi-game-IP SOP reuse.
+parameters:
+  - name: vlm_output_json
+    type: string
+    required: true
+    label:
+      en_US: VLM Output JSON
+      zh_Hans: VLM 输出 JSON
+    human_description:
+      en_US: The raw VLM output as a JSON string containing events, views, metrics, and squads arrays.
+      zh_Hans: VLM 的原始输出 JSON 字符串，包含 events、views、metrics 和 squads 数组。
+    llm_description: >
+      JSON string of the VLM output object. Must contain keys: events (array),
+      views (array), metrics (array), squads (array). Each entry should have
+      at minimum a "k" field (frame index) and optionally "video_time",
+      "confidence", "type", "actor", "target", "team", "target_team".
+    form: llm
+
+  - name: frames_json
+    type: string
+    required: true
+    label:
+      en_US: Frames JSON
+      zh_Hans: 帧列表 JSON
+    human_description:
+      en_US: The frames list from /extract-frames response as a JSON string. Each frame must have frame_index and video_time (or timestamp_seconds).
+      zh_Hans: 来自抽帧步骤的帧列表 JSON 字符串。每帧必须包含 frame_index 和 video_time（或 timestamp_seconds）。
+    llm_description: >
+      JSON string of the frames array from the extract-frames step. Each element
+      must have "frame_index" (int) and either "video_time" or "timestamp_seconds" (float).
+    form: llm
+
+  - name: game_type
+    type: string
+    required: false
+    default: pubg_mobile
+    label:
+      en_US: Game Type
+      zh_Hans: 游戏类型
+    human_description:
+      en_US: Game IP identifier for rule-pack selection. Default "pubg_mobile". Reserved for future multi-game-IP SOP support.
+      zh_Hans: 游戏 IP 标识，用于规则包选择。默认 "pubg_mobile"。为未来多游戏 IP SOP 复用预留。
+    llm_description: >
+      Optional game type identifier. Currently "pubg_mobile" (default) is fully
+      supported. Reserved for future extension to other game IPs that share
+      the same validator shell but use different rule packs.
+    form: llm
+
+output:
+  type: object
+  properties:
+    events:
+      type: array
+      description: Final cleaned & enriched events (ground-truth timestamps, priority, confidence_tier, state_ok, causality_ok, anonymized names).
+    views:
+      type: array
+      description: L1-cleaned views list with ground-truth timestamps.
+    metrics:
+      type: array
+      description: L1-cleaned metrics list with ground-truth timestamps.
+    squads:
+      type: array
+      description: L1-cleaned squads list with anonymized player names.
+    drift_log:
+      type: array
+      description: Log of timestamp drift corrections (VLM vs ground truth) exceeding the threshold.
+    intent_analysis:
+      type: object
+      description: Intent recognition results (multi_kill, rescue_attempt, team_fight, team_wipe).
+    short_video_optimization:
+      type: object
+      description: Short-video rhythm metrics — event_density, climax_points, rhythm_score, recommended_cut_points, thinned_count.
+    sanity_checks:
+      type: object
+      description: Structured per-run health report — schema_complete, timeline_monotonic, state_machine_valid, causality_valid, hallucination_risk, drop_rate, confidence_distribution, rhythm_score, short_video_ready.
+    validation_log:
+      type: object
+      description: Summary statistics — input/l1/l2/final event counts, intent summary, game_type, timestamp.
+    stats:
+      type: object
+      description: Aggregate stats — input/l1/l2/output events, dropped, drift corrections, intent detections, state violations, causality violations.
+    game_type:
+      type: string
+      description: Echo of the game_type used for validation.
+    video_duration:
+      type: number
+      description: Video duration inferred from the frames' max timestamp.
+    error:
+      type: string
+      description: Error message if validation failed, null on success.
